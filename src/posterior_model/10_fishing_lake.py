@@ -1,4 +1,4 @@
-"""A lake on [0, 1]² full of fish, the black box of the fishing use case. Run: uv run python fishing_lake.py
+"""A lake on [0, 1]² full of fish, the black box of the fishing use case. Run: uv run python 10_fishing_lake.py
 
 The true fish density is known, so every BO run can be scored by its regret.
 A calm deep basin holds the most fish, a shallow river mouth holds fewer but catches there scatter strongly.
@@ -64,4 +64,4 @@ if __name__ == "__main__":
             bbox = dict(boxstyle="round", fc="white", ec="none", alpha=0.8)
             axis.annotate(label, point.tolist(), xytext=(8, 8), textcoords="offset points", fontsize=9, bbox=bbox)
     figure.tight_layout()
-    figure.savefig("fishing_lake.png", dpi=150)
+    figure.savefig("10_fishing_lake.png", dpi=150)

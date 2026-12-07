@@ -96,10 +96,6 @@ torch-uncertainty = [
     "lightning>=2.6.0",
     "torch-uncertainty>=0.11.0",
 ]
-botorch = [
-    { include-group = "torch" },
-    "botorch>=0.18.0",  # also pulls in gpytorch
-]
 all_ml = [
     { include-group = "torch" },
     { include-group = "torch_geometric" },
