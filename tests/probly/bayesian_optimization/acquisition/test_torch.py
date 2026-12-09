@@ -2,24 +2,18 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-import sys
-
 import pytest
 
 torch = pytest.importorskip("torch")
 botorch = pytest.importorskip("botorch")
 
-_REPO_ROOT = str(Path(__file__).resolve().parents[2])
-if _REPO_ROOT not in sys.path:
-    sys.path.insert(0, _REPO_ROOT)
-
-from botorch.acquisition.objective import ScalarizedPosteriorTransform  # noqa: E402
+from botorch.acquisition.objective import PosteriorTransform, ScalarizedPosteriorTransform  # noqa: E402
 from botorch.exceptions import UnsupportedError  # noqa: E402
 from botorch.models.model import Model  # noqa: E402
 from botorch.optim import optimize_acqf  # noqa: E402
+from botorch.posteriors import Posterior  # noqa: E402
 
-from bo.acquisition import (  # noqa: E402
+from probly.bayesian_optimization.acquisition import (  # noqa: E402
     ACQUISITION_REGISTRY,
     RiskAwareUCB,
     build_acquisition_function,
@@ -68,7 +62,13 @@ class _DummyBoTorchModel(Model):
     def batch_shape(self) -> torch.Size:
         return torch.Size()
 
-    def posterior(self, X: torch.Tensor, **kwargs: object) -> object:
+    def posterior(
+        self,
+        X: torch.Tensor,
+        output_indices: list[int] | None = None,
+        observation_noise: bool | torch.Tensor = False,
+        posterior_transform: PosteriorTransform | None = None,
+    ) -> Posterior:
         raise NotImplementedError
 
 
