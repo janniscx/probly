@@ -109,6 +109,7 @@ all_ml = [
     { include-group = "laplace" },
     { include-group = "transformers" },
     { include-group = "torch-uncertainty" },
+    { include-group = "botorch" },
 ]
 test = [
     "pytest>=8.3.5",       # for testing
