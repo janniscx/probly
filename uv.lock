@@ -2734,6 +2734,7 @@ dependencies = [
 [package.dev-dependencies]
 all-ml = [
     { name = "accelerate" },
+    { name = "botorch" },
     { name = "curvlinops-for-pytorch" },
     { name = "flax" },
     { name = "jax" },
@@ -2768,6 +2769,7 @@ botorch = [
 ]
 dev = [
     { name = "accelerate", marker = "python_full_version >= '3.13'" },
+    { name = "botorch", marker = "python_full_version >= '3.13'" },
     { name = "curvlinops-for-pytorch", marker = "python_full_version >= '3.13'" },
     { name = "datasets", marker = "python_full_version >= '3.13'" },
     { name = "flax", marker = "python_full_version >= '3.13'" },
@@ -2885,6 +2887,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 all-ml = [
     { name = "accelerate", specifier = ">=0.24.1" },
+    { name = "botorch", specifier = ">=0.18.0" },
     { name = "curvlinops-for-pytorch", specifier = ">=2.0,<3.0" },
     { name = "flax", specifier = ">=0.12.5" },
     { name = "jax", specifier = ">=0.8.1" },
@@ -2919,6 +2922,7 @@ botorch = [
 ]
 dev = [
     { name = "accelerate", marker = "python_full_version >= '3.13' and python_full_version < '3.15'", specifier = ">=0.24.1" },
+    { name = "botorch", marker = "python_full_version >= '3.13' and python_full_version < '3.15'", specifier = ">=0.18.0" },
     { name = "curvlinops-for-pytorch", marker = "python_full_version >= '3.13' and python_full_version < '3.15'", specifier = ">=2.0,<3.0" },
     { name = "datasets", marker = "python_full_version >= '3.13' and python_full_version < '3.15'", specifier = ">=3.0.0" },
     { name = "flax", marker = "python_full_version >= '3.13' and python_full_version < '3.15'", specifier = ">=0.12.5" },
