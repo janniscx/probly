@@ -9,9 +9,10 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 
-from botorch.acquisition import UpperConfidenceBound
+from botorch.acquisition import AcquisitionFunction, UpperConfidenceBound
 from botorch.models.model import Model
 from botorch.posteriors.gpytorch import GPyTorchPosterior
+from botorch.utils.transforms import t_batch_mode_transform
 from gpytorch.distributions import MultivariateNormal
 import torch
 from torch import nn
@@ -195,24 +196,38 @@ class ProblyModel(Model):
         self.predictor = predictor
         self.uncertainty = uncertainty
 
-    def posterior(self, X, observation_noise=False, **kwargs):
+    def parts(self, X):
         shape = X.shape[:-1]
-        X_flat = X.reshape(-1, X.shape[-1])
-        mean, au, eu = uncertainties(self.predictor, X_flat)
-        if self.uncertainty == "aleatoric":
-            var = au
-        elif self.uncertainty == "epistemic":
-            var = eu
-        else:  # "total"
-            var = au + eu
-        mean = mean.reshape(shape)
-        var = var.reshape(shape).clamp_min(1e-9)
-        return GPyTorchPosterior(MultivariateNormal(mean, torch.diag_embed(var)))
+        mean, au, eu = uncertainties(self.predictor, X.reshape(-1, X.shape[-1]))
+        return mean.reshape(shape), au.reshape(shape), eu.reshape(shape)
+
+    def posterior(self, X, observation_noise=False, **kwargs):
+        mean, au, eu = self.parts(X)
+        var = {"aleatoric": au, "epistemic": eu, "total": au + eu}[self.uncertainty]
+        return GPyTorchPosterior(MultivariateNormal(mean, torch.diag_embed(var.clamp_min(1e-9))))
 
 
-# 6. The switch over several days
+# 6. Decomposed UCB
+# UCB with its uncertainty split: EU earns a bonus, AU gets the weight lam.
+# lam = 1 penalizes AU, lam = 0 leaves AU out, lam = -1 rewards AU.
+
+AU_WEIGHTS = {"penalize": 1.0, "ignore": 0.0, "reward": -1.0}
+
+
+class DecomposedUCB(AcquisitionFunction):
+
+    def __init__(self, model, beta=2.0, lam=1.0):
+        super().__init__(model=model)
+        self.beta, self.lam = beta, lam
+
+    @t_batch_mode_transform(expected_q=1)
+    def forward(self, X):
+        mean, au, eu = self.model.parts(X)
+        return (mean + self.beta * eu.clamp_min(1e-9).sqrt() - self.lam * au.clamp_min(1e-9).sqrt()).squeeze(-1)
+
+
+# 7. The switch over several days
 # One setting for all days, or a list with one setting per day.
-
 
 def schedule_for(uncertainty, days):
     """Turn the uncertainty argument into one name per day."""
@@ -229,7 +244,7 @@ if __name__ == "__main__":
     from matplotlib.patches import Circle
     import matplotlib.pyplot as plt
 
-    # 7. The lake
+    # 8. The lake
     # A spot is (x1, x2), so d = 2. The lake comes from fishing_lake.py in the parent folder.
     # The 40 start hauls are far from the best spot (the basin).
     torch.manual_seed(0)
@@ -240,7 +255,7 @@ if __name__ == "__main__":
     catch = lake.catch(trips, generator)
     check = torch.tensor([[0.20, 0.25], [0.60, 0.25], [0.72, 0.68]])
 
-    # 8. Tests: the same bridge with every method
+    # 9. Tests: the same bridge with every method
     # Checked spots: the noisy river mouth, calm water, and the never visited best spot.
     models = {}
     for name, make in METHODS.items():
@@ -257,16 +272,16 @@ if __name__ == "__main__":
             print(f"   {spot:10} AU = {a:7.4f}   EU = {e:7.4f}")
         print("   EU higher at the best spot than at the mouth:", bool(eu[2] > eu[0]))
 
-    # 9. BO loop
+    # 10. BO loop
     # Same lake, same start hauls, same UCB for every method, 15 days.
     # Regret = how far the best visited spot is from the best spot of the lake (0 = found it).
 
-    def run_bo(make, X, Y, uncertainty="epistemic", days=15):
+    def run_bo(make, X, Y, uncertainty="epistemic", days=15, au=None):
         generator = torch.Generator().manual_seed(1)
         regrets = []
         for mode in schedule_for(uncertainty, days):
             m = ProblyModel(make(X, Y), uncertainty=mode)  # the switch for this day
-            acq_day = UpperConfidenceBound(m, beta=4.0)
+            acq_day = UpperConfidenceBound(m, beta=4.0) if au is None else DecomposedUCB(m, lam=AU_WEIGHTS[au])
             next_spot, _ = optimize_acqf(acq_day, bounds=lake.BOUNDS.to(X), q=1, num_restarts=5, raw_samples=128)
             next_spot = next_spot.detach()
             X = torch.cat([X, next_spot])
@@ -277,11 +292,13 @@ if __name__ == "__main__":
     # Every method with every position of the switch, plus one schedule that changes the switch after 10 days.
     switch_positions = {mode: mode for mode in UNCERTAINTIES}
     switch_positions["epistemic->total"] = ["epistemic"] * 10 + ["total"] * 5
-    print("BO loop (15 days, UCB):")
+    settings = {label: (uncertainty, None) for label, uncertainty in switch_positions.items()}
+    settings |= {f"AU {au}": ("epistemic", au) for au in AU_WEIGHTS}
+    print("BO loop (15 days, UCB and DecomposedUCB):")
     for name, make in METHODS.items():
-        for label, uncertainty in switch_positions.items():
+        for label, (uncertainty, au) in settings.items():
             torch.manual_seed(1)
-            X_run, regrets = run_bo(make, trips, catch, uncertainty=uncertainty)
+            X_run, regrets = run_bo(make, trips, catch, uncertainty=uncertainty, au=au)
             new = X_run[40:]
             at_best = int(((new - lake.BASIN.to(new)).norm(dim=-1) < 0.15).sum())
             at_mouth = int(((new - lake.MOUTH.to(new)).norm(dim=-1) < 0.15).sum())
@@ -289,7 +306,7 @@ if __name__ == "__main__":
                 f"   {name:9} {label:17} final regret {regrets[-1]:.3f}   visits: best spot {at_best}, mouth {at_mouth}"
             )
 
-    # 10. Maps: one row per method
+    # 11. Maps: one row per method
     # Red: noisy river mouth. Green: best spot, never visited. Orange: start hauls.
     n = 60
     x1, x2 = torch.meshgrid(torch.linspace(0, 1, n), torch.linspace(0, 1, n), indexing="xy")
