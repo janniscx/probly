@@ -10,7 +10,11 @@ from flextype import flexdispatch
 
 from probly.predictor import Predictor, RandomPredictor, predict, predict_raw
 from probly.quantification._quantification import decompose
-from probly.quantification.decomposition.decomposition import CachingDecomposition, EpistemicDecomposition
+from probly.quantification.decomposition.decomposition import (
+    AdditiveDecomposition,
+    CachingDecomposition,
+    EpistemicDecomposition,
+)
 from probly.quantification.measure.distribution import DEFAULT_MEAN_FIELD_FACTOR, dempster_shafer_uncertainty
 from probly.representation.distribution import (
     CategoricalDistributionSample,
@@ -24,6 +28,8 @@ from probly.traverse_nn import nn_compose
 from pytraverse import CLONE, TRAVERSE_REVERSED, GlobalVariable, flexdispatch_traverser, traverse
 
 if TYPE_CHECKING:
+    from ndlike.array_like import ArrayLike
+
     from probly.representation.sample import Sample
 
 sngp_traverser = flexdispatch_traverser[object](name="sngp_traverser")
@@ -55,11 +61,28 @@ MOMENTUM = GlobalVariable[float](
     "MOMENTUM",
     "The momentum to use for updating the covariance matrix in the Gaussian process layer. Default is 0.999.",
 )
+NOISE_VARIANCE = GlobalVariable[float](
+    "NOISE_VARIANCE",
+    "Observation noise variance of the Gaussian likelihood in the Laplace approximation. Default is 1.0.",
+)
+
+SNGP_REGRESSION_NUM_OUTPUTS = 2
+"""Number of outputs of an SNGP regression head: the mean and the raw (pre-softplus) noise level."""
 
 
 @runtime_checkable
 class SNGPPredictor[**In, Out: GaussianDistribution](RandomPredictor[In, Out], Protocol):
     """A predictor that applies the SNGP representer."""
+
+
+@runtime_checkable
+class SNGPRegressor[**In, Out: GaussianDistribution](SNGPPredictor[In, Out], Protocol):
+    """An SNGP predictor for heteroscedastic regression.
+
+    The wrapped network outputs two values per input: the mean and a raw noise
+    level. The GP output layer puts a Gaussian over both, whose variance on the
+    mean output is the epistemic uncertainty.
+    """
 
 
 @flexdispatch
@@ -164,6 +187,108 @@ def sngp[**In, Out: GaussianDistribution](
         An ``SNGPPredictor`` whose ``predict(...)`` returns a
         ``GaussianDistribution`` over logits.
     """
+    return _sngp_traverse(
+        base,
+        name=name,
+        n_power_iterations=n_power_iterations,
+        norm_multiplier=norm_multiplier,
+        eps=eps,
+        num_random_features=num_random_features,
+        ridge_penalty=ridge_penalty,
+        momentum=momentum,
+        random_feature_init_std=random_feature_init_std,
+        noise_variance=1.0,
+        caller="sngp",
+    )
+
+
+@predictor_transformation(permitted_predictor_types=None, preserve_predictor_type=False)
+@SNGPRegressor.register_factory
+def sngp_regression[**In, Out: GaussianDistribution](
+    base: Predictor[In, Out],
+    noise_variance: float = 1.0,
+    name: str = "weight",
+    n_power_iterations: int = 1,
+    norm_multiplier: float = 6.0,
+    eps: float = 1e-12,
+    num_random_features: int = 1024,
+    ridge_penalty: float = 1.0,
+    momentum: float = -1.0,
+    random_feature_init_std: float = 1.0,
+) -> SNGPRegressor[In, Out]:
+    """Wrap a regression model with SNGP based on :cite:`liuSimplePrincipled2020`.
+
+    Applies the same transformation as :func:`sngp`, but marks the result as an
+    :class:`SNGPRegressor`, so that the representer returns a mean together with
+    an aleatoric and an epistemic variance instead of a categorical sample.
+
+    The model's output must have two columns: the regression mean and a raw
+    noise level, which is mapped to the aleatoric variance by
+    ``softplus(raw) + 1e-6``. Usually this is a final ``nn.Linear`` with two
+    outputs that becomes the GP layer. The epistemic variance is the GP
+    posterior variance of the mean column.
+
+    Training mirrors classification SNGP: optimize a Gaussian negative
+    log-likelihood on the first output of the training-mode forward pass and
+    call :func:`reset_precision_matrix` at the start of every epoch in the
+    default accumulate mode.
+
+    Args:
+        base: The regression model to wrap. Its output must have two columns
+            (mean and raw noise level).
+        noise_variance: Observation noise variance used to weight the
+            precision-matrix update of the GP layer (Gaussian-likelihood
+            Laplace approximation). Use :func:`set_noise_variance` to change it
+            after training. Defaults to ``1.0`` (unweighted).
+        name: See :func:`sngp`.
+        n_power_iterations: See :func:`sngp`.
+        norm_multiplier: See :func:`sngp`.
+        eps: See :func:`sngp`.
+        num_random_features: See :func:`sngp`.
+        ridge_penalty: See :func:`sngp`.
+        momentum: See :func:`sngp`.
+        random_feature_init_std: See :func:`sngp`.
+
+    Returns:
+        An ``SNGPRegressor`` whose ``predict(...)`` returns a
+        ``GaussianDistribution`` over the two outputs.
+
+    Raises:
+        ValueError: If ``noise_variance`` is not positive.
+    """
+    if noise_variance <= 0:
+        msg = f"noise_variance must be positive, got {noise_variance}."
+        raise ValueError(msg)
+    return _sngp_traverse(
+        base,
+        name=name,
+        n_power_iterations=n_power_iterations,
+        norm_multiplier=norm_multiplier,
+        eps=eps,
+        num_random_features=num_random_features,
+        ridge_penalty=ridge_penalty,
+        momentum=momentum,
+        random_feature_init_std=random_feature_init_std,
+        noise_variance=noise_variance,
+        caller="sngp_regression",
+    )
+
+
+def _sngp_traverse[T](
+    base: T,
+    *,
+    name: str,
+    n_power_iterations: int,
+    norm_multiplier: float,
+    eps: float,
+    num_random_features: int,
+    ridge_penalty: float,
+    momentum: float,
+    random_feature_init_std: float,
+    noise_variance: float,
+    caller: str,
+) -> T:
+    """Run the SNGP traversal shared by :func:`sngp` and :func:`sngp_regression`."""
     transformed = traverse(
         base,
         nn_compose(sngp_traverser),
@@ -179,16 +304,17 @@ def sngp[**In, Out: GaussianDistribution](
             RIDGE_PENALTY: ridge_penalty,
             MOMENTUM: momentum,
             RANDOM_FEATURE_INIT_STD: random_feature_init_std,
+            NOISE_VARIANCE: noise_variance,
         },
     )
     skipped = _collect_skipped_param_bearing_layer_classes(transformed)
     if skipped:
         warnings.warn(
-            f"sngp(): the following parameter-bearing layer types were not "
+            f"{caller}(): the following parameter-bearing layer types were not "
             f"spectrally normalized and will violate the bi-Lipschitz "
             f"property of the hidden mapping (paper Eq. 5): {skipped}. "
             f"SNGP currently only wraps nn.Linear and nn.Conv2d.",
-            stacklevel=2,
+            stacklevel=4,
         )
     return transformed
 
@@ -219,6 +345,36 @@ def _collect_skipped_param_bearing_layer_classes(predictor: Any) -> list[str]:  
     mapping (paper Eq. 5) is not enforced for those layers.
     """
     msg = f"_collect_skipped_param_bearing_layer_classes not implemented for type {type(predictor).__name__}."
+    raise NotImplementedError(msg)
+
+
+@flexdispatch
+def set_noise_variance(predictor: Any, noise_variance: float, x: Any = None) -> None:  # noqa: ANN401
+    """Set the observation noise variance of every SNGP layer in ``predictor``.
+
+    The noise variance scales the precision-matrix update of the GP layer by
+    ``1 / noise_variance`` (Gaussian-likelihood Laplace approximation), so the
+    epistemic variance shrinks less where the data is noisy. A common choice
+    is the mean aleatoric variance of a trained :func:`sngp_regression` model
+    on its training inputs.
+
+    Changing the noise variance only affects future precision-matrix updates.
+    Pass the training inputs ``x`` to rebuild the precision matrix of an
+    already trained model with one forward pass over ``x``; this pass leaves
+    all weights and the train/eval mode of the model unchanged. In EMA mode
+    (``momentum > 0``) the rebuilt precision matrix is the single-batch EMA
+    update, not an exact refit.
+
+    Args:
+        predictor: A predictor returned by :func:`sngp` or :func:`sngp_regression`.
+        noise_variance: The observation noise variance. Must be positive.
+        x: Optional training inputs used to rebuild the precision matrix.
+
+    Raises:
+        ValueError: If ``noise_variance`` is not positive or ``predictor``
+            has no SNGP layer.
+    """
+    msg = f"set_noise_variance not implemented for type {type(predictor).__name__}."
     raise NotImplementedError(msg)
 
 
@@ -283,3 +439,85 @@ class SNGPDecomposition[T](CachingDecomposition, EpistemicDecomposition[T]):
     def _epistemic(self) -> T:
         """The epistemic uncertainty: SNGP's mean-field-adjusted Dempster-Shafer score."""
         return dempster_shafer_uncertainty(self.distribution, mean_field_factor=self.mean_field_factor)  # ty:ignore[invalid-return-type]
+
+
+@runtime_checkable
+class SNGPRegressionRepresentation(Representation, Protocol):
+    """Representation of an SNGP regression prediction.
+
+    Holds, per input, the predicted mean, the aleatoric variance (the predicted
+    observation noise) and the epistemic variance (the GP posterior variance
+    of the mean).
+    """
+
+    @property
+    def mean(self) -> ArrayLike:
+        """The predicted mean, shape ``(batch,)``."""
+
+    @property
+    def aleatoric_variance(self) -> ArrayLike:
+        """The predicted observation noise variance, shape ``(batch,)``."""
+
+    @property
+    def epistemic_variance(self) -> ArrayLike:
+        """The GP posterior variance of the mean, shape ``(batch,)``."""
+
+
+@flexdispatch
+def create_sngp_regression_representation(distribution: GaussianDistribution) -> SNGPRegressionRepresentation:
+    """Create an SNGP regression representation from the Gaussian output of an SNGP regressor.
+
+    Args:
+        distribution: Gaussian over the two outputs (mean, raw noise level) as
+            returned by :func:`predict` on an :class:`SNGPRegressor`.
+
+    Returns:
+        The :class:`SNGPRegressionRepresentation` with mean, aleatoric and
+        epistemic variance.
+    """
+    msg = f"No SNGP regression representation factory registered for type {type(distribution)}."
+    raise NotImplementedError(msg)
+
+
+@representer.register(SNGPRegressor)
+class SNGPRegressionRepresenter[**In, Out: GaussianDistribution](
+    Representer[Any, In, Out, SNGPRegressionRepresentation]
+):
+    """Representer that turns an SNGP regressor's Gaussian into mean, aleatoric and epistemic variance."""
+
+    @override
+    def represent(self, *args: In.args, **kwargs: In.kwargs) -> SNGPRegressionRepresentation:
+        distribution = predict(self.predictor, *args, **kwargs)
+        num_outputs = distribution.mean.shape[-1]
+        if num_outputs != SNGP_REGRESSION_NUM_OUTPUTS:
+            msg = (
+                f"SNGP regression needs {SNGP_REGRESSION_NUM_OUTPUTS} outputs (mean, raw noise level), "
+                f"got {num_outputs}."
+            )
+            raise ValueError(msg)
+        return create_sngp_regression_representation(distribution)
+
+
+@decompose.register(SNGPRegressionRepresentation)
+@dataclass(frozen=True, slots=True, weakref_slot=True, repr=False)
+class SNGPRegressionDecomposition[T](AdditiveDecomposition[T, T, T]):
+    """Additive variance decomposition of an SNGP regression prediction.
+
+    - Aleatoric uncertainty: the predicted observation noise variance.
+    - Epistemic uncertainty: the GP posterior variance of the mean.
+    - Total uncertainty: their sum, the variance of the predictive Gaussian.
+    """
+
+    representation: SNGPRegressionRepresentation
+
+    @override
+    @property
+    def _aleatoric(self) -> T:
+        """The aleatoric uncertainty: the predicted observation noise variance."""
+        return self.representation.aleatoric_variance  # ty:ignore[invalid-return-type]
+
+    @override
+    @property
+    def _epistemic(self) -> T:
+        """The epistemic uncertainty: the GP posterior variance of the mean."""
+        return self.representation.epistemic_variance  # ty:ignore[invalid-return-type]
