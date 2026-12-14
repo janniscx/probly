@@ -18,18 +18,15 @@ from torch import nn
 
 from probly.method.dropout import DropoutPredictor, dropout
 from probly.method.ensemble import ensemble
-from probly.method.sngp import reset_precision_matrix
+from probly.method.sngp import reset_precision_matrix, set_noise_variance, sngp_regression
 from probly.predictor import GaussianDistributionPredictor
+from probly.quantification import decompose
+from probly.quantification.decomposition.variance import SecondOrderVarianceDecomposition
+from probly.representation.sample import Sample
 from probly.representer import representer
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))  # fishing_lake.py lives one folder up
 import fishing_lake as lake
-from sngp_regression import (
-    estimate_noise_variance,
-    set_noise_variance,
-    sngp,
-    uncertainties as representer_uncertainties,
-)
 
 # 1. Networks
 # GaussianNet predicts a mean and a variance with two heads (used by ensemble and dropout).
@@ -119,7 +116,7 @@ def train_sngp(net, X, Y, steps=600):
 
 # 3. Methods
 # Each function builds a probly model and trains it.
-# SNGP uses sngp(..., task="regression") from sngp_regression.py.
+# SNGP uses probly's sngp_regression.
 # sngp_split: plain noise head. sngp_noise: GP layer weighted with the estimated noise.
 
 
@@ -137,23 +134,22 @@ def make_dropout(X, Y):
 
 
 def make_sngp(X, Y):
-    net = sngp(SNGPNet(X.shape[-1]), task="regression", num_random_features=256)
+    net = sngp_regression(SNGPNet(X.shape[-1]), num_random_features=256)
     train_sngp(net, X, Y)
     return net
 
 
 def make_sngp_split(X, Y):
-    net = sngp(SNGPSplitNet(X.shape[-1]), task="regression", num_random_features=256)
+    net = sngp_regression(SNGPSplitNet(X.shape[-1]), num_random_features=256)
     nn.utils.parametrize.remove_parametrizations(net.noise_head, "weight")
     train_sngp(net, X, Y)
     return net
 
 
 def make_sngp_noise(X, Y):
-    net = sngp(SNGPNet(X.shape[-1]), task="regression", num_random_features=256)
+    net = sngp_regression(SNGPNet(X.shape[-1]), num_random_features=256)
     train_sngp(net, X, Y)
-    noise = estimate_noise_variance(representer(net), X)
-    set_noise_variance(net, noise, X)
+    set_noise_variance(net, estimate_noise_variance(net, X), X)
     return net
 
 
@@ -167,13 +163,28 @@ METHODS = {
 
 
 # 4. From a probly model to mean, AU and EU
-# The same path for every method: representer -> decomposition -> mean, AU, EU (see sngp_regression.py).
+# The same path for every method: representer -> decomposition -> mean, AU, EU.
 # SNGP: AU = predicted noise, EU = GP variance. Ensemble and dropout: probly splits the variance of their samples.
 
 
 def uncertainties(predictor, X):
+    """Get mean, AU and EU for the points X. Works for SNGP, ensemble and dropout."""
     kwargs = {"num_samples": 30} if isinstance(predictor, DropoutPredictor) else {}
-    return representer_uncertainties(representer(predictor, **kwargs), X)
+    representation = representer(predictor, **kwargs).predict(X)
+    if isinstance(representation, Sample):  # ensemble, dropout: several Gaussians per point
+        mean = representation.tensor.mean.mean(dim=-1).squeeze(-1)
+        dec = SecondOrderVarianceDecomposition(representation)  # variance, not probly's default entropy
+    else:  # SNGP regression: one Gaussian per point
+        mean = representation.mean
+        dec = decompose(representation)
+    return mean, dec.aleatoric.squeeze(-1), dec.epistemic.squeeze(-1)
+
+
+def estimate_noise_variance(predictor, X):
+    """Guess how noisy the data is: the average AU over the points X."""
+    with torch.no_grad():
+        _, au, _ = uncertainties(predictor, X)
+    return au.mean().item()
 
 
 # 5. The bridge: ProblyModel

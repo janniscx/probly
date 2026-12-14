@@ -4,6 +4,8 @@ The true fish density is known, so every BO run can be scored by its regret.
 A calm deep basin holds the most fish, a shallow river mouth holds fewer but catches there scatter strongly.
 """
 
+from __future__ import annotations
+
 import torch
 
 BASIN, MOUTH = torch.tensor([0.72, 0.68]), torch.tensor([0.2, 0.25])

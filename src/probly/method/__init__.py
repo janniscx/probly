@@ -35,7 +35,7 @@ from probly.method.graph_posterior_network import (
 from probly.method.het_net import het_net
 from probly.method.mahalanobis import mahalanobis
 from probly.method.masksembles import masksembles
-from probly.method.sngp import sngp
+from probly.method.sngp import sngp, sngp_regression
 from probly.method.subensemble import subensemble
 from probly.method.swag import swag
 from probly.method.vbll import vbll
@@ -73,6 +73,7 @@ __all__ = [
     "mahalanobis",
     "masksembles",
     "sngp",
+    "sngp_regression",
     "subensemble",
     "swag",
     "vbll",

@@ -1933,6 +1933,7 @@ class SNGPLayer(nn.Module):
         ridge_penalty: float = 1.0,
         momentum: float = -1.0,
         random_feature_init_std: float = 1.0,
+        noise_variance: float = 1.0,
     ) -> None:
         """Initialize the SNGPLayer.
 
@@ -1956,11 +1957,20 @@ class SNGPLayer(nn.Module):
             random_feature_init_std: Standard deviation of the Gaussian used
                 to initialize the frozen random projection ``W_L``. Defaults
                 to ``1.0``.
+            noise_variance: Observation noise variance ``sigma^2`` of the
+                Gaussian likelihood used in the Laplace approximation. Every
+                precision-matrix update is scaled by ``1 / noise_variance``,
+                so noisy data shrinks the epistemic variance less. Defaults
+                to ``1.0`` (the unweighted update used for classification).
         """
         super().__init__()
+        if noise_variance <= 0:
+            msg = f"noise_variance must be positive, got {noise_variance}."
+            raise ValueError(msg)
         self.num_random_features = num_random_features
         self.ridge_penalty = ridge_penalty
         self.momentum = momentum
+        self.noise_variance = noise_variance
 
         # Frozen Random Fourier Features (paper Eq. 7).
         # `random_feature_init_std` scales `W_L`. With std=1.0 (paper) `cos` operates
@@ -2006,13 +2016,14 @@ class SNGPLayer(nn.Module):
         Uses Gaussian-likelihood / shared-covariance Laplace approximation,
         matching ``baselines/imagenet/sngp.py`` (file docstring lines 26-30):
         ``prob_multiplier = 1`` for all classes. Per-class precision matrices
-        (paper Eq. 9) are not implemented.
+        (paper Eq. 9) are not implemented. The update is scaled by
+        ``1 / noise_variance``, the precision of the Gaussian likelihood.
 
         Args:
             phi: Random Fourier features of shape ``(batch_size, num_random_features)``.
         """
         with torch.no_grad():
-            batch_update = phi.t() @ phi  # (num_random_features, num_random_features)
+            batch_update = phi.t() @ phi / self.noise_variance  # (num_random_features, num_random_features)
             if self.momentum > 0:
                 batch_size = phi.shape[0]
                 batch_update = batch_update / batch_size
