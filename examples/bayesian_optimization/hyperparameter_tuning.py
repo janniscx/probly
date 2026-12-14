@@ -1,3 +1,21 @@
+"""
+Bayesian hyperparameter search for GarmentClassifier with MC dropout (probly).
+
+How uncertainty is used in the loop
+-----------------------------------
+1. After every trial the trained model is analysed with probly's representer:
+   epistemic AND aleatoric uncertainty per validation image.
+2. Objective of a trial (a single number for the GP):
+       -( validation_loss + uq_weight * (1 - error_auroc_epistemic) )
+   error_auroc_epistemic = how well epistemic uncertainty separates wrong from
+   correct predictions (computed with probly's evaluate_ood).
+3. Choosing the next trial: a second GP learns "hyperparameters -> mean epistemic
+   uncertainty". The next starting point maximises
+       log EI(x)  -  epistemic_weight * predicted_log_epistemic(x)
+   i.e. expected improvement, damped where the model is predicted to be epistemically
+   uncertain. epistemic_weight = 0 switches this off; a negative value prefers
+   regions with HIGH epistemic uncertainty instead.
+"""
 import argparse
 import json
 import math
@@ -6,18 +24,19 @@ import time
 import torch
 import torch.nn.functional as F
 import torchvision
+from botorch.acquisition import AcquisitionFunction, LogExpectedImprovement
+from botorch.fit import fit_gpytorch_mll
 from botorch.models import SingleTaskGP
 from botorch.models.transforms import Normalize, Standardize
-from botorch.fit import fit_gpytorch_mll
-from botorch.acquisition import LogExpectedImprovement
 from botorch.optim import optimize_acqf
 from botorch.utils.sampling import draw_sobol_samples
+from botorch.utils.transforms import t_batch_mode_transform
 from gpytorch.mlls import ExactMarginalLogLikelihood
 
-from probly.method import dropout
-from probly.representer import representer
-from probly.quantification import quantify
 from probly.evaluation.ood import evaluate_ood
+from probly.method import dropout
+from probly.quantification import quantify
+from probly.representer import representer
 
 if __package__:
     from . import pytorch_training as training
@@ -30,48 +49,28 @@ dtype = torch.double
 bounds = torch.tensor([[-3.5, -6., 0.0],
                        [-0.5, -2., 0.5]], dtype=dtype)
 
+METRIC_NAMES = ('mc_nll', 'mc_accuracy', 'mean_epistemic', 'mean_aleatoric',
+                'error_auroc_epistemic', 'error_auroc_aleatoric')
+
+
+# ===========================================================================
+# 1. Model
+# ===========================================================================
 
 def build_model(p, seed, device):
-    """
-    Build the model using the dropout function of probly to turn it uncertainty-aware
-    """
+    """Build the model using the dropout function of probly to turn it uncertainty-aware."""
     torch.manual_seed(seed)
     net = training.GarmentClassifier(dropout=0.0)
     model = dropout(net, p=p, predictor_type="logit_classifier")
     return model.to(device)
 
 
-# ---------------------------------------------------------------------------
-# Uncertainty quantification (probly representer)
-# ---------------------------------------------------------------------------
-
-def auroc(pos: torch.Tensor, neg: torch.Tensor) -> float:
-    """P(score of a random `pos` item > score of a random `neg` item); 0.5 = uninformative."""
-    if len(pos) == 0 or len(neg) == 0:
-        return 0.5
-    ranks = torch.cat([pos, neg]).argsort().argsort().float() + 1
-    return ((ranks[:len(pos)].sum() - len(pos) * (len(pos) + 1) / 2) / (len(pos) * len(neg))).item()
-
+# ===========================================================================
+# 2. Uncertainty quantification (probly)
+# ===========================================================================
 
 @torch.no_grad()
-def epistemic(model, images, num_samples: int, chunk: int = 1000) -> torch.Tensor:
-    """Per-image epistemic uncertainty from probly's representer (`num_samples` stochastic passes)."""
-    rep = representer(model, num_samples=num_samples)
-    return torch.cat([
-        quantify(rep.represent(images[i:i + chunk])).epistemic.detach().float().flatten()
-        for i in range(0, len(images), chunk)
-    ])
-
-def aleatoric(model, images, num_samples: int, chunk: int = 1000) -> torch.Tensor:
-    rep = representer(model, num_samples=num_samples)
-    return torch.cat([
-        quantify(rep.represent(images[i:i + chunk])).aleatoric.detach().float().flatten()
-        for i in range(0, len(images), chunk)
-    ])
-
-
-@torch.no_grad()
-def mc_probs(model, images, num_samples: int, chunk: int = 1000) -> torch.Tensor:
+def mc_probs(model, images, num_samples, chunk=1000):
     """MC-averaged class probabilities. train() keeps dropout on (this CNN has no batch-norm)."""
     model.train()
     return torch.cat([
@@ -81,50 +80,75 @@ def mc_probs(model, images, num_samples: int, chunk: int = 1000) -> torch.Tensor
     ])
 
 
-def uncertainty_metrics(model, images, labels, *, num_samples: int):
-    """Return (metrics dict, per-image epistemic uncertainty) for a trained MC-dropout model.
+@torch.no_grad()
+def uncertainties(model, images, num_samples, chunk=1000):
+    """Per-image (epistemic, aleatoric) uncertainty from probly's representer, as CPU tensors."""
+    rep = representer(model, num_samples=num_samples)
+    epistemic, aleatoric = [], []
+    for i in range(0, len(images), chunk):
+        q = quantify(rep.represent(images[i:i + chunk]))
+        epistemic.append(q.epistemic.detach().float().flatten().cpu())
+        aleatoric.append(q.aleatoric.detach().float().flatten().cpu())
+    return torch.cat(epistemic), torch.cat(aleatoric)
 
-    error_auroc: how well epistemic uncertainty separates misclassified from correctly
-    classified images (0.5 = useless, 1.0 = perfect). It needs only labelled data, so it
-    can be computed on the validation split during tuning.
+
+def separation_auroc(scores_low, scores_high):
+    """AUROC (probly's evaluate_ood) for telling `scores_high` apart from `scores_low`.
+
+    Used in two ways:  correct vs. wrong predictions,  in-distribution vs. OOD images.
+    1.0 = the second group is always more uncertain, 0.5 = no information.
+    """
+    if len(scores_low) == 0 or len(scores_high) == 0:
+        return None
+    return evaluate_ood(scores_low.numpy(), scores_high.numpy())['auroc']
+
+
+def uncertainty_metrics(model, images, labels, *, num_samples):
+    """Predictive quality and uncertainty quality of a trained MC-dropout model.
+
+    Returns (metrics dict, per-image epistemic, per-image aleatoric).
     """
     probs = mc_probs(model, images, num_samples)
-    epi = epistemic(model, images, num_samples)
-    ale = aleatoric(model, images, num_samples)
-    correct = probs.argmax(dim=1) == labels
+    epistemic, aleatoric = uncertainties(model, images, num_samples)
+    correct = (probs.argmax(dim=1) == labels).cpu()
     nll = -probs.gather(1, labels.unsqueeze(1)).clamp_min(1e-12).log().mean().item()
     metrics = dict(
-        mc_val_nll=nll,
-        mc_val_accuracy=correct.float().mean().item(),
-        val_epistemic=epi.mean().item(),
-        val_aleatoric=ale.mean().item(),
-        error_auroc=auroc(epi[~correct], epi[correct]),
+        mc_nll=nll,
+        mc_accuracy=correct.float().mean().item(),
+        mean_epistemic=epistemic.mean().item(),
+        mean_aleatoric=aleatoric.mean().item(),
+        error_auroc_epistemic=separation_auroc(epistemic[correct], epistemic[~correct]),
+        error_auroc_aleatoric=separation_auroc(aleatoric[correct], aleatoric[~correct]),
     )
-    return metrics, epi
+    return metrics, epistemic, aleatoric
 
 
 def load_mnist_ood(device):
-    """Fashion MNIST as an out-of-distribution set, preprocessed"""
-    ds = torchvision.datasets.FashionMNIST(training.data_dir, train=False, download=True)
+    """MNIST digits as an out-of-distribution set, preprocessed like FashionMNIST."""
+    ds = torchvision.datasets.MNIST(training.data_dir, train=False, download=True)
     return ds.data.float().div(255).sub(0.5).div(0.5).unsqueeze(1).to(device)
 
 
-def final_uncertainty_report(model, data, device, *, num_samples: int = 50, size: int = 2000) -> dict:
+def final_uncertainty_report(model, data, device, *, num_samples=50, size=2000):
     """Uncertainty on the untouched test set, plus OOD detection against MNIST."""
-    x, y = data.test[0][:size], data.test[1][:size]
-    metrics, epi_id, ale_id = uncertainty_metrics(model, x, y, num_samples=num_samples)
-    epi_ood = epistemic(model, load_mnist_ood(device)[:size], num_samples)
-    metrics['epistemic_ood_mean'] = epi_ood.mean().item()
-    metrics['ood_auroc'] = auroc(epi_ood, epi_id)  # OOD images should be MORE uncertain
-    print('Uncertainty on test set:')
-    for k, v in metrics.items():
-        print(f'  {k}: {v:.4f}')
+    images, labels = data.test[0][:size], data.test[1][:size]
+    metrics, epi_id, ale_id = uncertainty_metrics(model, images, labels, num_samples=num_samples)
+    epi_ood, ale_ood = uncertainties(model, load_mnist_ood(device)[:size], num_samples)
+    metrics.update(
+        mean_epistemic_ood=epi_ood.mean().item(),
+        mean_aleatoric_ood=ale_ood.mean().item(),
+        ood_auroc_epistemic=separation_auroc(epi_id, epi_ood),
+        ood_auroc_aleatoric=separation_auroc(ale_id, ale_ood),
+    )
+    print('Uncertainty on test set (FashionMNIST) vs. OOD (MNIST):')
+    for name, value in metrics.items():
+        print(f'  {name}: {value:.4f}' if value is not None else f'  {name}: n/a')
     return metrics
 
 
-# ---------------------------------------------------------------------------
-# BO objective
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# 3. Objective of one trial
+# ===========================================================================
 
 def objective(x: torch.Tensor, data: training.FashionMNISTSplits, *, epochs: int,
               batch_size: int, seed: int, device: torch.device,
@@ -132,14 +156,11 @@ def objective(x: torch.Tensor, data: training.FashionMNISTSplits, *, epochs: int
               ) -> tuple[float, dict]:
     """Train a fresh MC-dropout model; return (objective value, per-trial info).
 
-    objective = -( validation_loss + uq_weight * (1 - error_auroc) )
-
-    The second term rewards models whose epistemic uncertainty is higher on the images
-    they get wrong. uq_weight=0 reproduces the original validation-loss-only objective.
+    objective = -( validation_loss + uq_weight * (1 - error_auroc_epistemic) )
 
     `seed` fixes weight init, dropout masks and batch order, so the same (x, seed)
-    reproduces the same value; different seeds expose the objective's noise.
-    Diverged runs (and runs worse than guessing) are scored as DIVERGED_LOSS.
+    reproduces the same value. Diverged runs (and runs worse than guessing) are scored
+    as DIVERGED_LOSS and get no uncertainty metrics.
     """
     lr, wd, p = 10 ** x[0].item(), 10 ** x[1].item(), x[2].item()
     model = build_model(p, seed, device)
@@ -150,26 +171,78 @@ def objective(x: torch.Tensor, data: training.FashionMNISTSplits, *, epochs: int
     diverged = not math.isfinite(validation_loss)
     validation_loss = training.DIVERGED_LOSS if diverged else min(validation_loss, training.DIVERGED_LOSS)
 
-    metrics = dict(mc_val_nll=None, mc_val_accuracy=None, val_epistemic=None, error_auroc=None)
+    metrics = dict.fromkeys(METRIC_NAMES)  # all None unless the model trained fine
     if not diverged:
-        metrics, _ = uncertainty_metrics(model, data.val[0][:uq_size], data.val[1][:uq_size],
-                                         num_samples=uq_samples)
-    auc = metrics['error_auroc']
-    if auc is None or not math.isfinite(auc):
-        auc = 0.5
+        metrics, _, _ = uncertainty_metrics(model, data.val[0][:uq_size], data.val[1][:uq_size],
+                                            num_samples=uq_samples)
 
-    y = -(validation_loss + uq_weight * (1.0 - auc))
+    auroc = metrics['error_auroc_epistemic']
+    if auroc is None or not math.isfinite(auroc):
+        auroc = 0.5  # "uncertainty tells us nothing"
+
+    y = -(validation_loss + uq_weight * (1.0 - auroc))
     return y, dict(val_loss=validation_loss, **metrics)
 
+
+# ===========================================================================
+# 4. Choosing the next trial
+# ===========================================================================
+
+class EpistemicWeightedLogEI(AcquisitionFunction):
+    """log EI(x) - weight * (predicted log mean epistemic uncertainty at x).
+
+    Equivalent to EI(x) * exp(-weight * mu_epistemic(x)): improvement is rewarded,
+    but less so where the second GP predicts high epistemic uncertainty.
+    """
+
+    def __init__(self, log_ei, epistemic_gp, weight):
+        super().__init__(model=log_ei.model)
+        self.log_ei = log_ei
+        self.epistemic_gp = epistemic_gp
+        self.weight = weight
+
+    @t_batch_mode_transform(expected_q=1)
+    def forward(self, X):
+        predicted = self.epistemic_gp.posterior(X).mean.squeeze(-1).squeeze(-1)
+        return self.log_ei(X) - self.weight * predicted
+
+
+def fit_gp(X, Y):
+    gp = SingleTaskGP(X, Y,
+                      input_transform=Normalize(d=bounds.shape[1], bounds=bounds),
+                      outcome_transform=Standardize(m=1))
+    fit_gpytorch_mll(ExactMarginalLogLikelihood(gp.likelihood, gp))
+    return gp
+
+
+def next_candidate(hyperparameters, train_Y, history, epistemic_weight, min_epistemic_points=5):
+    """Fit the GP(s) on all trials so far and return the next hyperparameters to try."""
+    acq = LogExpectedImprovement(fit_gp(hyperparameters, train_Y), best_f=train_Y.max())
+
+    # Second GP: hyperparameters -> log(mean epistemic uncertainty), only for trials that trained fine
+    ok = [i for i, r in enumerate(history) if r['mean_epistemic'] is not None]
+    if epistemic_weight != 0 and len(ok) >= min_epistemic_points:
+        log_epistemic = torch.tensor(
+            [[math.log(max(history[i]['mean_epistemic'], 1e-6))] for i in ok], dtype=dtype)
+        acq = EpistemicWeightedLogEI(acq, fit_gp(hyperparameters[ok], log_epistemic), epistemic_weight)
+
+    candidate, _ = optimize_acqf(acq, bounds=bounds, q=1, num_restarts=10, raw_samples=256)
+    return candidate
+
+
+# ===========================================================================
+# 5. Search loop
+# ===========================================================================
 
 def search(data: training.FashionMNISTSplits, *, initial_trials: int = 8, iterations: int = 25,
            trial_epochs: int = 2, batch_size: int = 128, seed: int = 0,
            uq_weight: float = 1.0, uq_samples: int = 20, uq_size: int = 2000,
+           epistemic_weight: float = 0.5,
            device: torch.device = torch.device('cpu')) -> tuple[torch.Tensor, torch.Tensor, list[dict]]:
     """Run BO; return (all evaluated hyperparameters, their objective values, per-trial log)."""
-    # Note: the GP/acquisition step is tiny and stays on CPU in double precision;
+    # Note: the GPs/acquisition step is tiny and stays on CPU in double precision;
     # only the CNN training trials run on `device`.
-    history: list[dict] = []
+    history: list[dict] = []  # history[i] belongs to row i of `hyperparameters`
 
     def evaluate(x):
         trial = len(history) + 1
@@ -183,39 +256,33 @@ def search(data: training.FashionMNISTSplits, *, initial_trials: int = 8, iterat
                       weight_decay=10 ** x[1].item(), dropout=x[2].item(),
                       objective=y, seconds=dt, **info)
         history.append(record)
-        auc = record['error_auroc']
-        auc_txt = 'n/a' if auc is None else f'{auc:.3f}'
+
+        def fmt(v):
+            return 'n/a' if v is None else f'{v:.3f}'
         print(f"  trial {trial:3d}: lr={record['lr']:.2e} wd={record['weight_decay']:.2e} "
               f"dropout={record['dropout']:.2f} -> val_loss={record['val_loss']:.4f} "
-              f"err_auroc={auc_txt} objective={y:.4f} ({dt:.1f}s)", flush=True)
+              f"epistemic={fmt(record['mean_epistemic'])} aleatoric={fmt(record['mean_aleatoric'])} "
+              f"err_auroc(epi/ale)={fmt(record['error_auroc_epistemic'])}/"
+              f"{fmt(record['error_auroc_aleatoric'])} objective={y:.4f} ({dt:.1f}s)", flush=True)
         return y
 
     # 1. Initial design
-    sobol_seed = seed
-    hyperparameters = draw_sobol_samples(bounds, n=initial_trials, q=1, seed=sobol_seed).squeeze(1)
+    hyperparameters = draw_sobol_samples(bounds, n=initial_trials, q=1, seed=seed).squeeze(1)
     train_Y = torch.tensor([[evaluate(x)] for x in hyperparameters], dtype=dtype)
 
     # 2. BO loop
     for _ in range(iterations):
-        model = SingleTaskGP(
-            hyperparameters, train_Y,
-            input_transform=Normalize(d=bounds.shape[1], bounds=bounds),
-            outcome_transform=Standardize(m=1),
-        )
-        fit_gpytorch_mll(ExactMarginalLogLikelihood(model.likelihood, model))
-
-        # TODO: Custom acquisition functions can be added here
-        acq = LogExpectedImprovement(model, best_f=train_Y.max())
-        candidate, _ = optimize_acqf(
-            acq, bounds=bounds, q=1, num_restarts=10, raw_samples=256,
-        )
-
+        candidate = next_candidate(hyperparameters, train_Y, history, epistemic_weight)
         y_new = torch.tensor([[evaluate(candidate.squeeze(0))]], dtype=dtype)
         hyperparameters = torch.cat([hyperparameters, candidate])
         train_Y = torch.cat([train_Y, y_new])
 
     return hyperparameters, train_Y, history
 
+
+# ===========================================================================
+# 6. Command line entry point
+# ===========================================================================
 
 def main():
     parser = argparse.ArgumentParser(description='Bayesian hyperparameter search for GarmentClassifier')
@@ -228,7 +295,10 @@ def main():
                         help='use only this many training images per trial (default: all 50k)')
     parser.add_argument('--seed', type=int, default=0, help='base seed for Sobol design and trials')
     parser.add_argument('--uq-weight', type=float, default=1.0,
-                        help='weight of the uncertainty-quality term in the objective (0 = validation loss only)')
+                        help='weight of the (1 - error AUROC) term in the objective (0 = validation loss only)')
+    parser.add_argument('--epistemic-weight', type=float, default=0.5,
+                        help='how strongly predicted epistemic uncertainty steers the next trial '
+                             '(>0 prefers low, <0 prefers high, 0 = plain expected improvement)')
     parser.add_argument('--uq-samples', type=int, default=20,
                         help='stochastic forward passes per trial for uncertainty estimation')
     parser.add_argument('--uq-size', type=int, default=2000,
@@ -250,7 +320,7 @@ def main():
     X, Y, history = search(data, initial_trials=args.initial_trials, iterations=args.iterations,
                            trial_epochs=args.trial_epochs, batch_size=args.batch_size,
                            seed=args.seed, uq_weight=args.uq_weight, uq_samples=args.uq_samples,
-                           uq_size=args.uq_size, device=device)
+                           uq_size=args.uq_size, epistemic_weight=args.epistemic_weight, device=device)
     elapsed = time.perf_counter() - t0
     best_idx = Y.argmax().item()
     best = X[best_idx]
@@ -264,7 +334,7 @@ def main():
                   bounds=bounds.tolist(), history=history)
 
     if not args.no_final_test:
-        # Retrain the winner (same construction and seed as its BO trial) and report on the untouched test set.
+        # Retrain the winner (same construction and seed as its BO trial); test set is used only here.
         best_seed = history[best_idx]['seed']
         model = build_model(best[2].item(), best_seed, device)
         optimizer = training.setOptimizer(model, 10 ** best[0].item(), momentum=0.9,
