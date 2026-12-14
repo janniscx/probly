@@ -7,9 +7,11 @@ replaces the last dense layer of a network with a random Fourier feature
 Gaussian process and spectrally normalizes the layers before it. The GP
 posterior variance then grows with the distance to the training data.
 
-``sngp_regression`` applies the same transformation to a regression network
-whose last layer has two outputs: the mean and a raw noise level. This gives
-a decomposition into
+The SNGP paper only covers classification. ``sngp_regression`` is an
+extension in ``probly``: it applies the same transformation to a regression
+network whose last layer has two outputs, the mean and a raw noise level, as
+in the heteroscedastic regression setup of :cite:`kendallWhatUncertainties2017`.
+This gives a decomposition into
 
 * the aleatoric uncertainty ``softplus(raw noise) + 1e-6``, the predicted noise
   of the data, and

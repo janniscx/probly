@@ -216,11 +216,31 @@ def sngp_regression[**In, Out: GaussianDistribution](
     momentum: float = -1.0,
     random_feature_init_std: float = 1.0,
 ) -> SNGPRegressor[In, Out]:
-    """Wrap a regression model with SNGP based on :cite:`liuSimplePrincipled2020`.
+    """Wrap a heteroscedastic regression model with an SNGP output layer.
 
-    Applies the same transformation as :func:`sngp`, but marks the result as an
-    :class:`SNGPRegressor`, so that the representer returns a mean together with
-    an aleatoric and an epistemic variance instead of a categorical sample.
+    Applies the same transformation as :func:`sngp` (spectral normalization and
+    a random Fourier feature GP output layer, :cite:`liuSimplePrincipled2020`),
+    but marks the result as an :class:`SNGPRegressor`, so that the representer
+    returns a mean together with an aleatoric and an epistemic variance instead
+    of a categorical sample.
+
+    .. note::
+       :cite:`liuSimplePrincipled2020` defines SNGP for classification only.
+       The regression variant is an extension in ``probly`` and not part of the
+       paper: it combines the SNGP output layer with a heteroscedastic Gaussian
+       head as in :cite:`kendallWhatUncertainties2017` and decomposes the
+       predictive variance additively (see :class:`SNGPRegressionDecomposition`).
+
+       The precision-matrix update follows the paper's derivation: the random
+       Fourier feature expansion turns the GP output layer into a Bayesian
+       linear model, whose posterior precision is approximated by Laplace's
+       method (Eq. 9 of :cite:`liuSimplePrincipled2020`). For a Gaussian
+       likelihood with noise variance ``sigma^2``, the Hessian factor
+       ``p_hat * (1 - p_hat)`` of Eq. 9 becomes ``1 / sigma^2``, giving
+       ``inv(Sigma) = I + sum_i phi_i phi_i^T / sigma^2``, and the Laplace
+       approximation is exact. This is Bayesian linear regression on learned
+       network features, as used for Bayesian optimization by
+       :cite:`snoekScalableBayesian2015`.
 
     The model's output must have two columns: the regression mean and a raw
     noise level, which is mapped to the aleatoric variance by
@@ -237,8 +257,9 @@ def sngp_regression[**In, Out: GaussianDistribution](
         base: The regression model to wrap. Its output must have two columns
             (mean and raw noise level).
         noise_variance: Observation noise variance used to weight the
-            precision-matrix update of the GP layer (Gaussian-likelihood
-            Laplace approximation). Use :func:`set_noise_variance` to change it
+            precision-matrix update of the GP layer by ``1 / noise_variance``
+            (the Gaussian-likelihood Hessian in Eq. 9 of
+            :cite:`liuSimplePrincipled2020`). Use :func:`set_noise_variance` to change it
             after training. Defaults to ``1.0`` (unweighted).
         name: See :func:`sngp`.
         n_power_iterations: See :func:`sngp`.
@@ -506,6 +527,11 @@ class SNGPRegressionDecomposition[T](AdditiveDecomposition[T, T, T]):
     - Aleatoric uncertainty: the predicted observation noise variance.
     - Epistemic uncertainty: the GP posterior variance of the mean.
     - Total uncertainty: their sum, the variance of the predictive Gaussian.
+
+    This split follows the heteroscedastic regression decomposition of
+    :cite:`kendallWhatUncertainties2017` with the SNGP GP variance as the
+    epistemic part. It is a ``probly`` extension; :cite:`liuSimplePrincipled2020`
+    proposes no aleatoric or total uncertainty measure.
     """
 
     representation: SNGPRegressionRepresentation
