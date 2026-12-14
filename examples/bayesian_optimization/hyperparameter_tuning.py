@@ -12,6 +12,8 @@ from botorch.optim import optimize_acqf
 from botorch.utils.sampling import draw_sobol_samples
 from gpytorch.mlls import ExactMarginalLogLikelihood
 
+from probly.method import dropout
+
 if __package__:
     from . import pytorch_training as training
 else:
@@ -23,6 +25,11 @@ dtype = torch.double
 bounds = torch.tensor([[-3.5, -6., 0.0],
                        [-0.5, -2., 0.5]], dtype=dtype)
 
+def build_model(p, seed, device):
+    torch.manual_seed(seed)
+    net = training.GarmentClassifier(dropout=0.0)
+    model = dropout(net, p=p, predictor_type="logit_classifier")
+    return model.to(device)
 
 def objective(x: torch.Tensor, data: training.FashionMNISTSplits, *, epochs: int,
               batch_size: int, seed: int, device: torch.device) -> float:
@@ -34,7 +41,7 @@ def objective(x: torch.Tensor, data: training.FashionMNISTSplits, *, epochs: int
     """
     lr, wd, p = 10 ** x[0].item(), 10 ** x[1].item(), x[2].item()
     torch.manual_seed(seed)
-    model = training.GarmentClassifier(dropout=p).to(device)
+    model = build_model(p,seed, device)
     optimizer = training.setOptimizer(model, lr, momentum=0.9, weight_decay=wd)
     validation_loss = training.fit_model(
         model, data.train_loader(batch_size, seed), data.val_loader(), optimizer, epochs=epochs,
