@@ -9,12 +9,12 @@ How uncertainty is used in the loop
        -( validation_loss + uq_weight * (1 - error_auroc_epistemic) )
    error_auroc_epistemic = how well epistemic uncertainty separates wrong from
    correct predictions (computed with probly's evaluate_ood).
-3. Choosing the next trial: a second GP learns "hyperparameters -> mean epistemic
-   uncertainty". The next starting point maximises
-       log EI(x)  -  epistemic_weight * predicted_log_epistemic(x)
-   i.e. expected improvement, damped where the model is predicted to be epistemically
-   uncertain. epistemic_weight = 0 switches this off; a negative value prefers
-   regions with HIGH epistemic uncertainty instead.
+3. Choosing the next trial: for every uncertainty type with a non-zero weight, an extra
+   GP learns "hyperparameters -> mean uncertainty". The next starting point maximises
+       EI(x)^1  *  epistemic(x)^EPISTEMIC_WEIGHT  *  aleatoric(x)^ALEATORIC_WEIGHT
+   (computed as a sum of logs). The predicted score (expected improvement) always has
+   weight 1.0. For each uncertainty type:
+       weight > 0  rewards it,   weight < 0  penalizes it,   weight == 0  ignores it.
 """
 import argparse
 import json
@@ -48,6 +48,13 @@ dtype = torch.double
 # SET BOUNDS HERE
 bounds = torch.tensor([[-3.5, -6., 0.0],
                        [-0.5, -2., 0.5]], dtype=dtype)
+
+# Influence of the PREDICTED uncertainty on the choice of the next trial (defaults; the
+# command-line flags --epistemic-weight / --aleatoric-weight override them).
+#   weight > 0: uncertainty is rewarded    weight < 0: uncertainty is penalized
+#   weight = 0: uncertainty is ignored     (the predicted score always has weight 1.0)
+EPISTEMIC_WEIGHT = -0.5
+ALEATORIC_WEIGHT = 0.0
 
 METRIC_NAMES = ('mc_nll', 'mc_accuracy', 'mean_epistemic', 'mean_aleatoric',
                 'error_auroc_epistemic', 'error_auroc_aleatoric')
@@ -188,23 +195,29 @@ def objective(x: torch.Tensor, data: training.FashionMNISTSplits, *, epochs: int
 # 4. Choosing the next trial
 # ===========================================================================
 
-class EpistemicWeightedLogEI(AcquisitionFunction):
-    """log EI(x) - weight * (predicted log mean epistemic uncertainty at x).
+class UncertaintyWeightedLogEI(AcquisitionFunction):
+    """log EI(x) + sum over uncertainty types of: weight * predicted_log_uncertainty(x).
 
-    Equivalent to EI(x) * exp(-weight * mu_epistemic(x)): improvement is rewarded,
-    but less so where the second GP predicts high epistemic uncertainty.
+    This is the log of   EI(x)^1 * epistemic(x)^w_epistemic * aleatoric(x)^w_aleatoric :
+      weight > 0 -> the uncertainty is rewarded   (higher predicted value is better)
+      weight < 0 -> the uncertainty is penalized  (lower predicted value is better)
+      weight = 0 -> no term at all (such types are never passed in, i.e. fully ignored)
+    The score (expected improvement) has exponent 1.0, so an uncertainty with weight 1.0
+    enters the decision with the same exponent as the score.
     """
 
-    def __init__(self, log_ei, epistemic_gp, weight):
+    def __init__(self, log_ei, terms):
+        """terms: list of (GP predicting log-uncertainty, weight) pairs."""
         super().__init__(model=log_ei.model)
         self.log_ei = log_ei
-        self.epistemic_gp = epistemic_gp
-        self.weight = weight
+        self.terms = terms
 
     @t_batch_mode_transform(expected_q=1)
     def forward(self, X):
-        predicted = self.epistemic_gp.posterior(X).mean.squeeze(-1).squeeze(-1)
-        return self.log_ei(X) - self.weight * predicted
+        value = self.log_ei(X)
+        for gp, weight in self.terms:
+            value = value + weight * gp.posterior(X).mean.squeeze(-1).squeeze(-1)
+        return value
 
 
 def fit_gp(X, Y):
@@ -215,16 +228,31 @@ def fit_gp(X, Y):
     return gp
 
 
-def next_candidate(hyperparameters, train_Y, history, epistemic_weight, min_epistemic_points=5):
-    """Fit the GP(s) on all trials so far and return the next hyperparameters to try."""
+def next_candidate(hyperparameters, train_Y, history, uncertainty_weights=None, min_points=5):
+    """Fit the GP(s) on all trials so far and return the next hyperparameters to try.
+
+    uncertainty_weights maps a history field ('mean_epistemic', 'mean_aleatoric') to its weight.
+    Weight 0 (or a missing entry) means that uncertainty is ignored: no GP is even fitted for it.
+    """
+    # Score term: expected improvement of the predicted score (always weight 1.0)
     acq = LogExpectedImprovement(fit_gp(hyperparameters, train_Y), best_f=train_Y.max())
 
-    # Second GP: hyperparameters -> log(mean epistemic uncertainty), only for trials that trained fine
-    ok = [i for i, r in enumerate(history) if r['mean_epistemic'] is not None]
-    if epistemic_weight != 0 and len(ok) >= min_epistemic_points:
-        log_epistemic = torch.tensor(
-            [[math.log(max(history[i]['mean_epistemic'], 1e-6))] for i in ok], dtype=dtype)
-        acq = EpistemicWeightedLogEI(acq, fit_gp(hyperparameters[ok], log_epistemic), epistemic_weight)
+    # Uncertainty terms: one GP per type, hyperparameters -> log(mean uncertainty),
+    # fitted only on trials that trained fine (diverged trials have no uncertainty value)
+    terms = []
+    for key, weight in (uncertainty_weights or {}).items():
+        if weight == 0:
+            continue
+        ok = [i for i, r in enumerate(history) if r[key] is not None]
+        if len(ok) < min_points:
+            print(f'  (only {len(ok)} usable trials to model {key}; ignored in this iteration)')
+            continue
+        log_uncertainty = torch.tensor(
+            [[math.log(max(history[i][key], 1e-6))] for i in ok], dtype=dtype)
+        terms.append((fit_gp(hyperparameters[ok], log_uncertainty), weight))
+
+    if terms:
+        acq = UncertaintyWeightedLogEI(acq, terms)
 
     candidate, _ = optimize_acqf(acq, bounds=bounds, q=1, num_restarts=10, raw_samples=256)
     return candidate
@@ -237,7 +265,7 @@ def next_candidate(hyperparameters, train_Y, history, epistemic_weight, min_epis
 def search(data: training.FashionMNISTSplits, *, initial_trials: int = 8, iterations: int = 25,
            trial_epochs: int = 2, batch_size: int = 128, seed: int = 0,
            uq_weight: float = 1.0, uq_samples: int = 20, uq_size: int = 2000,
-           epistemic_weight: float = 0.5,
+           uncertainty_weights: dict | None = None,
            device: torch.device = torch.device('cpu')) -> tuple[torch.Tensor, torch.Tensor, list[dict]]:
     """Run BO; return (all evaluated hyperparameters, their objective values, per-trial log)."""
     # Note: the GPs/acquisition step is tiny and stays on CPU in double precision;
@@ -272,7 +300,7 @@ def search(data: training.FashionMNISTSplits, *, initial_trials: int = 8, iterat
 
     # 2. BO loop
     for _ in range(iterations):
-        candidate = next_candidate(hyperparameters, train_Y, history, epistemic_weight)
+        candidate = next_candidate(hyperparameters, train_Y, history, uncertainty_weights)
         y_new = torch.tensor([[evaluate(candidate.squeeze(0))]], dtype=dtype)
         hyperparameters = torch.cat([hyperparameters, candidate])
         train_Y = torch.cat([train_Y, y_new])
@@ -296,9 +324,12 @@ def main():
     parser.add_argument('--seed', type=int, default=0, help='base seed for Sobol design and trials')
     parser.add_argument('--uq-weight', type=float, default=1.0,
                         help='weight of the (1 - error AUROC) term in the objective (0 = validation loss only)')
-    parser.add_argument('--epistemic-weight', type=float, default=0.5,
-                        help='how strongly predicted epistemic uncertainty steers the next trial '
-                             '(>0 prefers low, <0 prefers high, 0 = plain expected improvement)')
+    parser.add_argument('--epistemic-weight', type=float, default=EPISTEMIC_WEIGHT,
+                        help='weight of predicted epistemic uncertainty when choosing the next trial: '
+                             '>0 rewards it, <0 penalizes it, 0 ignores it (predicted score has weight 1.0). '
+                             'Negative values: use --epistemic-weight=-0.5')
+    parser.add_argument('--aleatoric-weight', type=float, default=ALEATORIC_WEIGHT,
+                        help='same for predicted aleatoric uncertainty')
     parser.add_argument('--uq-samples', type=int, default=20,
                         help='stochastic forward passes per trial for uncertainty estimation')
     parser.add_argument('--uq-size', type=int, default=2000,
@@ -320,7 +351,9 @@ def main():
     X, Y, history = search(data, initial_trials=args.initial_trials, iterations=args.iterations,
                            trial_epochs=args.trial_epochs, batch_size=args.batch_size,
                            seed=args.seed, uq_weight=args.uq_weight, uq_samples=args.uq_samples,
-                           uq_size=args.uq_size, epistemic_weight=args.epistemic_weight, device=device)
+                           uq_size=args.uq_size, device=device,
+                           uncertainty_weights=dict(mean_epistemic=args.epistemic_weight,
+                                                    mean_aleatoric=args.aleatoric_weight))
     elapsed = time.perf_counter() - t0
     best_idx = Y.argmax().item()
     best = X[best_idx]

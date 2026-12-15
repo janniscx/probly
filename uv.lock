@@ -2560,6 +2560,7 @@ wheels = [
 name = "probly"
 source = { editable = "." }
 dependencies = [
+    { name = "botorch" },
     { name = "flextype" },
     { name = "matplotlib" },
     { name = "mpltern" },
@@ -2715,6 +2716,7 @@ docs = ">=3.13,<3.15"
 
 [package.metadata]
 requires-dist = [
+    { name = "botorch", specifier = ">=0.18.1" },
     { name = "flextype", specifier = ">=0.3.0" },
     { name = "matplotlib", specifier = ">=3.9.2" },
     { name = "mpltern", specifier = ">=0.6.0" },
