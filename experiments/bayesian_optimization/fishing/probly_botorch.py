@@ -19,21 +19,15 @@ Run it from the repository root with
 
 from __future__ import annotations
 
-from collections.abc import Callable
-
 from botorch.acquisition import UpperConfidenceBound
 from botorch.optim import optimize_acqf
 from matplotlib.patches import Circle
 import matplotlib.pyplot as plt
 import torch
-from torch import nn
 
-from probly.bayesian_optimization import UNCERTAINTIES, estimate_noise_variance, schedule_for, uncertainties
+from probly.bayesian_optimization import UNCERTAINTIES, SurrogateFactory, schedule_for, uncertainties
 from probly.bayesian_optimization.botorch import ProblyModel
-from probly.method.dropout import dropout
-from probly.method.ensemble import ensemble
-from probly.method.sngp import reset_precision_matrix, set_noise_variance, sngp_regression
-from probly.predictor import GaussianDistributionPredictor
+from probly.bayesian_optimization.torch import TorchDropoutSurrogate, TorchEnsembleSurrogate, TorchSNGPSurrogate
 
 import fishing_lake as lake  # lives next to this script
 
@@ -48,166 +42,21 @@ import fishing_lake as lake  # lives next to this script
 lake.plot()
 
 # %%
-# Networks
-# --------
+# Surrogates
+# ----------
 #
-# ``GaussianNet`` predicts a mean and a variance with two heads (used by ensemble and dropout).
-# SNGP replaces the last ``nn.Linear`` of a network with a GP layer, so it needs a network with a
-# single last layer. ``SNGPNet`` has one head with two outputs: the mean and the raw variance.
-# ``SNGPSplitNet`` has two heads: a plain noise head (AU) and a GP head for the mean (EU).
+# Every method is a surrogate factory from :mod:`probly.bayesian_optimization.torch`: called with
+# all hauls so far, it builds a fresh network, applies the probly method and trains it (first the
+# mean with MSE, then mean and variance with the Gaussian negative log-likelihood).
+# ``sngp_split`` takes the noise from a plain linear head, ``sngp_noise`` weights the GP layer
+# with the estimated noise.
 
-
-class GaussianNet(nn.Module):
-    """Network with a mean head and a variance head."""
-
-    def __init__(self, d: int) -> None:
-        """Build the network for ``d`` input dimensions."""
-        super().__init__()
-        self.body = nn.Sequential(nn.Linear(d, 64), nn.Tanh(), nn.Linear(64, 64), nn.Tanh())
-        self.mean_head = nn.Linear(64, 1)
-        self.var_head = nn.Linear(64, 1)
-
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return mean and variance."""
-        h = self.body(x)
-        mean = self.mean_head(h)
-        variance = nn.functional.softplus(self.var_head(h)) + 1e-6
-        return mean, variance
-
-
-GaussianDistributionPredictor.register(GaussianNet)
-
-
-class SNGPNet(nn.Module):
-    """Network with one head that outputs the mean and the raw variance."""
-
-    def __init__(self, d: int) -> None:
-        """Build the network for ``d`` input dimensions."""
-        super().__init__()
-        self.body = nn.Sequential(nn.Linear(d, 64), nn.Tanh(), nn.Linear(64, 64), nn.Tanh())
-        self.head = nn.Linear(64, 2)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Return mean and raw variance stacked in the last dimension."""
-        return self.head(self.body(x))
-
-
-class SNGPSplitNet(nn.Module):
-    """Network with a plain noise head and a mean head that SNGP turns into the GP layer."""
-
-    def __init__(self, d: int) -> None:
-        """Build the network for ``d`` input dimensions."""
-        super().__init__()
-        self.body = nn.Sequential(nn.Linear(d, 64), nn.Tanh(), nn.Linear(64, 64), nn.Tanh())
-        self.noise_head = nn.Linear(64, 1)  # AU: plain linear layer
-        self.mean_head = nn.Linear(64, 1)  # registered last, so sngp turns it into the GP layer
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Return mean and raw noise, plus the GP variance after the SNGP transformation."""
-        h = self.body(x)
-        noise = self.noise_head(h)
-        gp = self.mean_head(h)
-        if isinstance(gp, tuple):  # after sngp: (mean, GP variance)
-            mean, var = gp
-            return torch.cat([mean, noise], dim=-1), torch.cat([var, torch.full_like(var, 1e-12)], dim=-1)
-        return torch.cat([gp, noise], dim=-1)
-
-
-# %%
-# Training
-# --------
-#
-# First only the mean is fitted (MSE), then mean and variance together (Gaussian negative
-# log-likelihood). For SNGP the precision matrix is reset every step, because every step sees all data.
-
-
-def gaussian_loss(step: int, mean: torch.Tensor, variance: torch.Tensor, Y: torch.Tensor) -> torch.Tensor:
-    """MSE warm-up for 150 steps, then the Gaussian negative log-likelihood."""
-    if step < 150:
-        return nn.functional.mse_loss(mean, Y)
-    return nn.functional.gaussian_nll_loss(mean, Y, variance)
-
-
-def train_fisherman(net: nn.Module, X: torch.Tensor, Y: torch.Tensor, steps: int = 600) -> None:
-    """Train a network that returns ``(mean, variance)``."""
-    opt = torch.optim.Adam(net.parameters(), lr=0.005)
-    net.train()
-    for step in range(steps):
-        opt.zero_grad()
-        mean, variance = net(X)
-        gaussian_loss(step, mean, variance, Y).backward()
-        opt.step()
-
-
-def train_sngp(net: nn.Module, X: torch.Tensor, Y: torch.Tensor, steps: int = 600) -> None:
-    """Train an SNGP regression network."""
-    opt = torch.optim.Adam(net.parameters(), lr=0.005)
-    net.train()
-    for step in range(steps):
-        reset_precision_matrix(net)
-        opt.zero_grad()
-        outputs, _ = net(X)
-        mean = outputs[:, :1]
-        variance = nn.functional.softplus(outputs[:, 1:]) + 1e-6
-        gaussian_loss(step, mean, variance, Y).backward()
-        opt.step()
-    net.eval()
-
-
-# %%
-# Methods
-# -------
-#
-# Each function builds a probly model and trains it. ``sngp_split`` uses a plain noise head,
-# ``sngp_noise`` weights the GP layer with the estimated noise.
-
-
-def make_ensemble(X: torch.Tensor, Y: torch.Tensor) -> nn.Module:
-    """Deep ensemble of five Gaussian networks."""
-    members = ensemble(GaussianNet(X.shape[-1]), num_members=5, reset_params=True)
-    for net in members:
-        train_fisherman(net, X, Y)
-    return members
-
-
-def make_dropout(X: torch.Tensor, Y: torch.Tensor) -> nn.Module:
-    """MC dropout Gaussian network."""
-    net = dropout(GaussianNet(X.shape[-1]), p=0.1)
-    train_fisherman(net, X, Y)
-    return net
-
-
-def make_sngp(X: torch.Tensor, Y: torch.Tensor) -> nn.Module:
-    """SNGP regression with one head."""
-    net = sngp_regression(SNGPNet(X.shape[-1]), num_random_features=256)
-    train_sngp(net, X, Y)
-    return net
-
-
-def make_sngp_split(X: torch.Tensor, Y: torch.Tensor) -> nn.Module:
-    """SNGP regression with a plain noise head."""
-    net = sngp_regression(SNGPSplitNet(X.shape[-1]), num_random_features=256)
-    nn.utils.parametrize.remove_parametrizations(net.noise_head, "weight")
-    train_sngp(net, X, Y)
-    return net
-
-
-def make_sngp_noise(X: torch.Tensor, Y: torch.Tensor) -> nn.Module:
-    """SNGP regression whose GP layer is weighted with the estimated noise."""
-    net = sngp_regression(SNGPNet(X.shape[-1]), num_random_features=256)
-    train_sngp(net, X, Y)
-    with torch.no_grad():
-        noise = estimate_noise_variance(net, X)
-    set_noise_variance(net, noise, X)
-    return net
-
-
-METHODS = {
-    "ensemble": make_ensemble,
-    "dropout": make_dropout,
-    "sngp": make_sngp,
-    "sngp_split": make_sngp_split,
-    "sngp_noise": make_sngp_noise,
+METHODS: dict[str, SurrogateFactory] = {
+    "ensemble": TorchEnsembleSurrogate(num_members=5),
+    "dropout": TorchDropoutSurrogate(p=0.1),
+    "sngp": TorchSNGPSurrogate(num_random_features=256),
+    "sngp_split": TorchSNGPSurrogate(num_random_features=256, split_noise=True),
+    "sngp_noise": TorchSNGPSurrogate(num_random_features=256, estimate_noise=True),
 }
 
 # %%
@@ -247,7 +96,7 @@ for name, make in METHODS.items():
 
 
 def run_bo(
-    make: Callable[[torch.Tensor, torch.Tensor], nn.Module],
+    make: SurrogateFactory,
     X: torch.Tensor,
     Y: torch.Tensor,
     uncertainty: str | list[str] = "epistemic",

@@ -1,15 +1,18 @@
 """Bayesian optimization with probly models as surrogates.
 
 The backend-agnostic helpers live here. The BoTorch bridge is in
-:mod:`probly.bayesian_optimization.botorch` (needs the optional ``botorch`` dependency group).
+:mod:`probly.bayesian_optimization.botorch` (needs the optional ``botorch`` dependency group),
+torch surrogate factories for deep ensembles, MC dropout and SNGP are in
+:mod:`probly.bayesian_optimization.torch`.
 """
 
 from __future__ import annotations
 
-from ._common import UNCERTAINTIES, estimate_noise_variance, schedule_for, uncertainties
+from ._common import UNCERTAINTIES, SurrogateFactory, estimate_noise_variance, schedule_for, uncertainties
 
 __all__ = [
     "UNCERTAINTIES",
+    "SurrogateFactory",
     "estimate_noise_variance",
     "schedule_for",
     "uncertainties",
