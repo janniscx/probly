@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from probly.method.dropout import DropoutPredictor
 from probly.quantification import decompose
@@ -16,6 +16,24 @@ if TYPE_CHECKING:
 
 UNCERTAINTIES = ("aleatoric", "epistemic", "total")
 """Names of the uncertainties a surrogate can hand to an acquisition function."""
+
+
+class SurrogateFactory(Protocol):
+    """Builds and trains a probly predictor from all observations of an optimization step.
+
+    Bayesian optimization refits the surrogate after every new observation. A factory hides how a
+    probly method builds its network, trains it and runs post-training steps, so the optimization
+    loop only calls it with the data and wraps the result in a BoTorch model.
+    """
+
+    def __call__(self, x: Any, y: Any) -> Any:  # noqa: ANN401
+        """Return a trained probly predictor.
+
+        Args:
+            x: Inputs of shape ``(n, d)``.
+            y: Observations of shape ``(n, 1)``.
+        """
+        ...
 
 
 def uncertainties(predictor: Any, x: Any, num_samples: int = 30) -> tuple[Any, Any, Any]:  # noqa: ANN401

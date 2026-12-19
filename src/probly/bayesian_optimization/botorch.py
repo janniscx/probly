@@ -27,6 +27,7 @@ class ProblyModel(Model):
     Args:
         predictor: A trained probly predictor with a Gaussian output.
         uncertainty: One of ``"aleatoric"``, ``"epistemic"`` or ``"total"``.
+        num_samples: Number of stochastic forward passes for dropout predictors.
 
     Raises:
         ValueError: If ``uncertainty`` is not one of the names above.
@@ -34,7 +35,7 @@ class ProblyModel(Model):
 
     num_outputs = 1
 
-    def __init__(self, predictor: Any, uncertainty: str = "epistemic") -> None:  # noqa: ANN401
+    def __init__(self, predictor: Any, uncertainty: str = "epistemic", num_samples: int = 30) -> None:  # noqa: ANN401
         """Initialize the model with a trained predictor and an uncertainty setting."""
         super().__init__()
         if uncertainty not in UNCERTAINTIES:
@@ -42,6 +43,7 @@ class ProblyModel(Model):
             raise ValueError(msg)
         self.predictor = predictor
         self.uncertainty = uncertainty
+        self.num_samples = num_samples
 
     def posterior(
         self,
@@ -68,7 +70,7 @@ class ProblyModel(Model):
             msg = f"ProblyModel has a single output, got output_indices={output_indices}"
             raise ValueError(msg)
         shape = X.shape[:-1]
-        mean, au, eu = uncertainties(self.predictor, X.reshape(-1, X.shape[-1]))
+        mean, au, eu = uncertainties(self.predictor, X.reshape(-1, X.shape[-1]), num_samples=self.num_samples)
         if self.uncertainty == "aleatoric":
             var = au
         elif self.uncertainty == "epistemic":
