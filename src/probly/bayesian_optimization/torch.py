@@ -17,10 +17,11 @@ from torch import nn
 
 from probly.method.dropout import dropout
 from probly.method.ensemble import ensemble
-from probly.method.sngp import reset_precision_matrix, set_noise_variance, sngp_regression
+from probly.method.sngp import reset_precision_matrix
 from probly.predictor import GaussianDistributionPredictor
 
 from ._common import estimate_noise_variance
+from .torch_sngp import set_noise_variance, sngp_regression
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -57,7 +58,7 @@ GaussianDistributionPredictor.register(TorchGaussianMLP)
 class TorchSNGPMLP(nn.Module):
     """MLP with a single head for the mean and the raw variance, the base network for SNGP.
 
-    :func:`~probly.method.sngp.sngp_regression` turns the head into the GP output layer, so both
+    :func:`~probly.bayesian_optimization.torch_sngp.sngp_regression` turns the head into the GP output layer, so both
     the mean and the noise estimate come from the GP layer.
 
     Args:
@@ -105,7 +106,9 @@ class TorchSNGPSplitMLP(nn.Module):
         return torch.cat([gp, noise], dim=-1)
 
 
-def _torch_gaussian_loss(step: int, warmup_steps: int, mean: torch.Tensor, variance: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+def _torch_gaussian_loss(
+    step: int, warmup_steps: int, mean: torch.Tensor, variance: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
     if step < warmup_steps:
         return nn.functional.mse_loss(mean, y)
     return nn.functional.gaussian_nll_loss(mean, y, variance)
@@ -233,7 +236,7 @@ class TorchSNGPSurrogate(TorchSurrogate):
         split_noise: If ``True``, the noise comes from a plain linear head
             (:class:`TorchSNGPSplitMLP`) instead of the GP layer.
         estimate_noise: If ``True``, the GP layer is weighted with the estimated noise variance
-            after training (see :func:`~probly.method.sngp.set_noise_variance`).
+            after training (see :func:`~probly.bayesian_optimization.torch_sngp.set_noise_variance`).
     """
 
     num_random_features: int = 256

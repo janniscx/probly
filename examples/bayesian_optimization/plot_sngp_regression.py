@@ -8,7 +8,7 @@ Gaussian process and spectrally normalizes the layers before it. The GP
 posterior variance then grows with the distance to the training data.
 
 The SNGP paper only covers classification. ``sngp_regression`` is an
-extension in ``probly``: it applies the same transformation to a regression
+extension used for Bayesian optimization in ``probly``: it applies the same transformation to a regression
 network whose last layer has two outputs, the mean and a raw noise level, as
 in the heteroscedastic regression setup of :cite:`kendallWhatUncertainties2017`.
 This gives a decomposition into
@@ -27,7 +27,8 @@ import matplotlib.pyplot as plt
 import torch
 from torch import nn
 
-from probly.method.sngp import reset_precision_matrix, set_noise_variance, sngp_regression
+from probly.bayesian_optimization.torch_sngp import set_noise_variance, sngp_regression
+from probly.method.sngp import reset_precision_matrix
 from probly.quantification import decompose
 from probly.representer import representer
 
