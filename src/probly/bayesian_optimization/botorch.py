@@ -69,17 +69,31 @@ class ProblyModel(Model):
         if output_indices is not None and list(output_indices) != [0]:
             msg = f"ProblyModel has a single output, got output_indices={output_indices}"
             raise ValueError(msg)
-        shape = X.shape[:-1]
-        mean, au, eu = uncertainties(self.predictor, X.reshape(-1, X.shape[-1]), num_samples=self.num_samples)
+        mean, eu, au = self.predict_decomposed(X)
         if self.uncertainty == "aleatoric":
             var = au
         elif self.uncertainty == "epistemic":
             var = eu
         else:
             var = au + eu
-        mean = mean.reshape(shape)
-        var = var.reshape(shape).clamp_min(1e-9)
-        posterior = GPyTorchPosterior(MultivariateNormal(mean, var.diag_embed()))
+        posterior = GPyTorchPosterior(MultivariateNormal(mean, var.clamp_min(1e-9).diag_embed()))
         if posterior_transform is not None:
             return posterior_transform(posterior)
         return posterior
+
+    def predict_decomposed(self, X: Tensor) -> tuple[Tensor, Tensor, Tensor]:  # noqa: N803
+        """Return the mean and both uncertainties at ``X``, independent of the ``uncertainty`` switch.
+
+        This is the interface of the decomposed acquisition functions in
+        :mod:`probly.bayesian_optimization.acquisition`, which weigh the epistemic and the aleatoric
+        uncertainty separately.
+
+        Args:
+            X: Input points of shape ``(..., q, d)``.
+
+        Returns:
+            A tuple ``(mean, epistemic variance, aleatoric variance)``, each of shape ``(..., q)``.
+        """
+        shape = X.shape[:-1]
+        mean, au, eu = uncertainties(self.predictor, X.reshape(-1, X.shape[-1]), num_samples=self.num_samples)
+        return mean.reshape(shape), eu.reshape(shape), au.reshape(shape)

@@ -9,9 +9,11 @@ import torch
 
 pytest.importorskip("botorch")
 
+from botorch.optim import optimize_acqf
 from torch import nn
 
 from probly.bayesian_optimization import uncertainties
+from probly.bayesian_optimization.acquisition import RiskAwareUCB
 from probly.bayesian_optimization.botorch import ProblyModel
 from probly.bayesian_optimization.torch import TorchDropoutSurrogate, TorchEnsembleSurrogate, TorchSNGPSurrogate
 from probly.method.ensemble import ensemble
@@ -134,3 +136,33 @@ def test_estimate_noise_changes_epistemic_uncertainty() -> None:
         _, _, eu_plain = uncertainties(plain, probe)
         _, _, eu_noise = uncertainties(weighted, probe)
     assert not torch.allclose(eu_plain, eu_noise)
+
+
+def test_predict_decomposed_order_and_shape() -> None:
+    x, y = _data()
+    predictor = FACTORIES["sngp"](x, y)
+    candidates = torch.rand(4, 1, 2)
+    with torch.no_grad():
+        mean, eu, au = ProblyModel(predictor).predict_decomposed(candidates)
+        ref_mean, ref_au, ref_eu = uncertainties(predictor, candidates.reshape(-1, 2))
+    assert mean.shape == eu.shape == au.shape == (4, 1)
+    assert torch.allclose(mean.flatten(), ref_mean)
+    assert torch.allclose(eu.flatten(), ref_eu)
+    assert torch.allclose(au.flatten(), ref_au)
+
+
+def test_risk_aware_ucb_on_probly_model() -> None:
+    x, y = _data()
+    model = ProblyModel(FACTORIES["sngp"](x, y))
+    acqf = RiskAwareUCB(model, beta=2.0, lam=1.5)
+    candidates = torch.rand(6, 1, 2)
+    with torch.no_grad():
+        values = acqf(candidates)
+        mean, eu, au = model.predict_decomposed(candidates)
+    expected = (
+        mean.squeeze(-1) + 2.0 * eu.squeeze(-1).clamp_min(1e-9).sqrt() - 1.5 * au.squeeze(-1).clamp_min(1e-9).sqrt()
+    )
+    assert values.shape == (6,)
+    torch.testing.assert_close(values, expected)
+    spot, _ = optimize_acqf(acqf, bounds=torch.tensor([[0.0, 0.0], [1.0, 1.0]]), q=1, num_restarts=2, raw_samples=16)
+    assert spot.shape == (1, 2)
