@@ -5,6 +5,9 @@ from __future__ import annotations
 import pytest
 
 from probly.method.ensemble import ensemble
+from probly.predictor import GaussianDistributionPredictor
+from probly.quantification import SecondOrderVarianceDecomposition
+from probly.representer import representer
 
 pytest.importorskip("torch")
 import torch
@@ -175,3 +178,34 @@ class TestGenerateTorchEnsemble:
         output_b = b(dummy_input)
 
         assert torch.allclose(output_a, output_b), "Outputs must be identical when parameters are not reset."
+
+
+class _GaussianRegressor(nn.Module):
+    """Regressor that returns the mean and the variance of a Gaussian."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.mean_head = nn.Linear(2, 1)
+        self.var_head = nn.Linear(2, 1)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.mean_head(x), nn.functional.softplus(self.var_head(x)) + 1e-6
+
+
+GaussianDistributionPredictor.register(_GaussianRegressor)
+
+
+def test_gaussian_ensemble_output_decomposes_by_variance() -> None:
+    """The ensemble sample of Gaussians splits by the law of total variance without an ambiguous dispatch."""
+    torch.manual_seed(0)
+    members = ensemble(_GaussianRegressor(), num_members=3, reset_params=True)
+    x = torch.randn(5, 2)
+
+    decomposition = SecondOrderVarianceDecomposition(representer(members).predict(x))
+
+    with torch.no_grad():
+        outputs = [member(x) for member in members]
+    means = torch.stack([mean for mean, _ in outputs])
+    variances = torch.stack([var for _, var in outputs])
+    torch.testing.assert_close(decomposition.aleatoric, variances.mean(0))
+    torch.testing.assert_close(decomposition.epistemic, means.var(0, unbiased=False))
