@@ -5,8 +5,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from probly.quantification import SecondOrderVarianceDecomposition
 from probly.representation.distribution.numpy_gaussian import NumpyGaussianDistribution, NumpyGaussianDistributionSample
-from probly.representation.sample import NumpySample
+from probly.representation.sample import NumpySample, create_sample
 
 
 def test_numpy_distribution_sample_negative_axis_and_copy_preserve_subclass() -> None:
@@ -320,3 +321,18 @@ class TestCreateGaussianDistribution:
 
         with pytest.raises(ValueError, match=r"\(\.\.\., 2\)"):
             create_gaussian_distribution(np.array([1.0, 2.0, 3.0]))
+
+
+def test_create_sample_of_numpy_gaussians_decomposes_by_variance() -> None:
+    """A sample of Gaussians matches the Gaussian sample type, so the variance measures dispatch unambiguously."""
+    sample = create_sample(
+        [
+            NumpyGaussianDistribution(mean=np.array([0.0, 1.0]), var=np.array([1.0, 2.0])),
+            NumpyGaussianDistribution(mean=np.array([2.0, 1.0]), var=np.array([3.0, 2.0])),
+        ]
+    )
+
+    assert isinstance(sample, NumpyGaussianDistributionSample)
+    decomposition = SecondOrderVarianceDecomposition(sample)
+    np.testing.assert_allclose(decomposition.aleatoric, np.array([2.0, 2.0]))
+    np.testing.assert_allclose(decomposition.epistemic, np.array([1.0, 0.0]))

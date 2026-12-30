@@ -9,7 +9,9 @@ import pytest
 pytest.importorskip("torch")
 import torch
 
-from probly.representation.distribution.torch_gaussian import TorchGaussianDistribution
+from probly.quantification import SecondOrderVarianceDecomposition
+from probly.representation.distribution.torch_gaussian import TorchGaussianDistribution, TorchGaussianDistributionSample
+from probly.representation.sample import create_sample
 from probly.representation.sample.torch import TorchSample
 
 
@@ -211,3 +213,18 @@ def test_torch_gaussian_rejects_uncorrected_arithmetic_options() -> None:
         torch.sub(distribution, distribution, alpha=2)
     with pytest.raises(TypeError):
         torch.mul(distribution, distribution)
+
+
+def test_create_sample_of_torch_gaussians_decomposes_by_variance() -> None:
+    """A sample of Gaussians matches the Gaussian sample type, so the variance measures dispatch unambiguously."""
+    sample = create_sample(
+        [
+            TorchGaussianDistribution(mean=torch.tensor([0.0, 1.0]), var=torch.tensor([1.0, 2.0])),
+            TorchGaussianDistribution(mean=torch.tensor([2.0, 1.0]), var=torch.tensor([3.0, 2.0])),
+        ]
+    )
+
+    assert isinstance(sample, TorchGaussianDistributionSample)
+    decomposition = SecondOrderVarianceDecomposition(sample)
+    torch.testing.assert_close(decomposition.aleatoric, torch.tensor([2.0, 2.0]))
+    torch.testing.assert_close(decomposition.epistemic, torch.tensor([1.0, 0.0]))

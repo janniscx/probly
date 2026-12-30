@@ -11,8 +11,10 @@ from jax import numpy as jnp
 from jax.experimental import checkify
 from scipy.stats import norm
 
+from probly.quantification import SecondOrderVarianceDecomposition
 from probly.representation.distribution.jax_categorical import JaxProbabilityCategoricalDistribution
-from probly.representation.distribution.jax_gaussian import JaxGaussianDistribution
+from probly.representation.distribution.jax_gaussian import JaxGaussianDistribution, JaxGaussianDistributionSample
+from probly.representation.sample import create_sample
 from probly.representation.sample.jax import JaxSample
 
 
@@ -378,3 +380,18 @@ class TestCreateGaussianDistribution:
 
         with pytest.raises(ValueError, match=r"\(\.\.\., 2\)"):
             create_gaussian_distribution(jnp.array([1.0, 2.0, 3.0]))
+
+
+def test_create_sample_of_jax_gaussians_decomposes_by_variance() -> None:
+    """A sample of Gaussians matches the Gaussian sample type, so the variance measures dispatch unambiguously."""
+    sample = create_sample(
+        [
+            JaxGaussianDistribution(mean=jnp.array([0.0, 1.0]), var=jnp.array([1.0, 2.0])),
+            JaxGaussianDistribution(mean=jnp.array([2.0, 1.0]), var=jnp.array([3.0, 2.0])),
+        ]
+    )
+
+    assert isinstance(sample, JaxGaussianDistributionSample)
+    decomposition = SecondOrderVarianceDecomposition(sample)
+    np.testing.assert_allclose(decomposition.aleatoric, jnp.array([2.0, 2.0]))
+    np.testing.assert_allclose(decomposition.epistemic, jnp.array([1.0, 0.0]))
